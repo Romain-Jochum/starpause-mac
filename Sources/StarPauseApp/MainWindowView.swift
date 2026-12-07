@@ -10,7 +10,13 @@ struct InstalledAppInfo: Identifiable, Hashable {
 
     static func scanInstalledApps() -> [InstalledAppInfo] {
         let fm = FileManager.default
-        let roots = ["/Applications", "/System/Applications"]
+        let roots = [
+            "/Applications",
+            "/Applications/Utilities",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            NSHomeDirectory() + "/Applications",
+        ]
         var seen = Set<String>()
         var results: [InstalledAppInfo] = []
 
