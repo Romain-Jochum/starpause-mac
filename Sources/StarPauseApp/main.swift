@@ -44,7 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case .website:
                     self.safariMonitor.closeBlockedTabs(forDomain: target.identifier)
                 case .app:
-                    self.appMonitor.terminateApp(bundleIdentifier: target.identifier)
+                    self.appMonitor.hideApp(bundleIdentifier: target.identifier)
                 }
             }
         )
