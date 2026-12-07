@@ -82,7 +82,6 @@ public final class AppMonitor {
             return
         case .blockedBySchedule, .dailyLimitReached:
             app.hide()
-            app.terminate()
             if showOverlay {
                 triggerOverlayIfNeeded(target: target, status: status, now: now)
             }
@@ -119,10 +118,9 @@ public final class AppMonitor {
         return nil
     }
 
-    public func terminateApp(bundleIdentifier: String) {
+    public func hideApp(bundleIdentifier: String) {
         for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == bundleIdentifier && !app.isTerminated {
             app.hide()
-            app.terminate()
         }
     }
 

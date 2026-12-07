@@ -607,36 +607,42 @@ struct LimitEditorSheet: View {
                 }
                 .pickerStyle(.segmented)
 
-                if targetKind == .website {
-                    TextField("Domain (e.g. youtube.com)", text: $domainInput)
-                        .textFieldStyle(.roundedBorder)
-                } else {
-                    TextField("Search apps...", text: $appSearch)
-                        .textFieldStyle(.roundedBorder)
-                    List(filteredApps, selection: $selectedApp) { app in
-                        HStack(spacing: 8) {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: 20, height: 20)
-                            Text(app.displayName)
-                            Spacer()
-                            Text(app.bundleIdentifier)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 10) {
+                    if targetKind == .website {
+                        TextField("Domain (e.g. youtube.com)", text: $domainInput)
+                            .textFieldStyle(.roundedBorder)
+                        Text("Enter a domain name to block or limit in Safari.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        TextField("Search apps...", text: $appSearch)
+                            .textFieldStyle(.roundedBorder)
+                        List(filteredApps, selection: $selectedApp) { app in
+                            HStack(spacing: 8) {
+                                Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: 20, height: 20)
+                                Text(app.displayName)
+                                Spacer()
+                                Text(app.bundleIdentifier)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .tag(app)
+                            .contentShape(Rectangle())
+                            .onTapGesture { selectedApp = app }
                         }
-                        .tag(app)
-                        .contentShape(Rectangle())
-                        .onTapGesture { selectedApp = app }
+                        .scrollContentBackground(.hidden)
+                        .frame(height: 156)
+                        .background(Color.primary.opacity(0.04), in: listShape)
+                        .clipShape(listShape)
+                        .overlay(
+                            listShape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                        )
                     }
-                    .scrollContentBackground(.hidden)
-                    .frame(height: 150)
-                    .background(Color.primary.opacity(0.04), in: listShape)
-                    .clipShape(listShape)
-                    .overlay(
-                        listShape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
-                    )
                 }
+                .frame(height: 196, alignment: .top)
             } else if let existing {
                 HStack(spacing: 10) {
                     TargetIconView(target: existing.target, size: 28)
@@ -754,7 +760,10 @@ struct ScheduleEditorSheet: View {
     @State private var endMin: Int = 30
     @State private var weekdays: Set<Int> = ScheduleRule.everyDay
     @State private var selectedTargets: Set<RuleTarget> = []
+    @State private var pickerKind: TargetKind = .website
     @State private var extraDomain: String = ""
+    @State private var appSearch: String = ""
+    @State private var installedApps: [InstalledAppInfo] = []
 
     private let dayLabels: [(Int, String)] = [
         (2, "Mon"), (3, "Tue"), (4, "Wed"), (5, "Thu"), (6, "Fri"), (7, "Sat"), (1, "Sun")
@@ -846,33 +855,132 @@ struct ScheduleEditorSheet: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
 
-                HStack {
-                    TextField("Add website domain...", text: $extraDomain)
-                        .textFieldStyle(.roundedBorder)
-                    Button("Add") {
-                        let norm = RuleTarget.normalizeDomain(extraDomain)
-                        if !norm.isEmpty {
-                            selectedTargets.insert(RuleTarget(kind: .website, identifier: norm))
-                            extraDomain = ""
-                        }
-                    }
-                    .buttonStyle(.bordered)
+                Picker("Type", selection: $pickerKind) {
+                    Text("Website").tag(TargetKind.website)
+                    Text("App").tag(TargetKind.app)
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
 
-                List {
-                    ForEach(Array(Set(availableTargets).union(selectedTargets)).sorted(by: { $0.displayName < $1.displayName }), id: \.self) { target in
-                        Toggle(isOn: Binding(
-                            get: { selectedTargets.contains(target) },
-                            set: { isOn in
-                                if isOn { selectedTargets.insert(target) } else { selectedTargets.remove(target) }
-                            }
-                        )) {
-                            Text(target.displayName)
+                VStack(alignment: .leading, spacing: 8) {
+                    if pickerKind == .website {
+                        HStack {
+                            TextField("Domain (e.g. youtube.com)", text: $extraDomain)
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit { addWebsiteDomain() }
+                            Button("Add", action: addWebsiteDomain)
+                                .buttonStyle(.bordered)
+                                .disabled(RuleTarget.normalizeDomain(extraDomain).isEmpty)
                         }
+
+                        if !knownWebsites.isEmpty {
+                            List(knownWebsites, id: \.self) { target in
+                                let isSelected = selectedTargets.contains(target)
+                                Button {
+                                    if isSelected {
+                                        selectedTargets.remove(target)
+                                    } else {
+                                        selectedTargets.insert(target)
+                                    }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        TargetIconView(target: target, size: 18)
+                                        Text(target.displayName)
+                                            .foregroundStyle(.primary)
+                                        Spacer()
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.5))
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .scrollContentBackground(.hidden)
+                            .frame(height: 130)
+                            .background(Color.primary.opacity(0.04), in: listShape)
+                            .clipShape(listShape)
+                            .overlay(
+                                listShape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                            )
+                        } else {
+                            Text("Enter any website domain above to add it to this schedule.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 4)
+                        }
+                    } else {
+                        TextField("Search apps...", text: $appSearch)
+                            .textFieldStyle(.roundedBorder)
+
+                        List(filteredApps) { app in
+                            let target = RuleTarget(
+                                kind: .app,
+                                identifier: app.bundleIdentifier,
+                                displayName: app.displayName
+                            )
+                            let isSelected = selectedTargets.contains(target)
+                            Button {
+                                if isSelected {
+                                    selectedTargets.remove(target)
+                                } else {
+                                    selectedTargets.insert(target)
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    TargetIconView(target: target, size: 20)
+                                    Text(app.displayName)
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary.opacity(0.5))
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .scrollContentBackground(.hidden)
+                        .frame(height: 130)
+                        .background(Color.primary.opacity(0.04), in: listShape)
+                        .clipShape(listShape)
+                        .overlay(
+                            listShape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                        )
                     }
                 }
-                .scrollContentBackground(.hidden)
-                .frame(height: 120)
+                .frame(height: 170, alignment: .top)
+
+                Text("SELECTED (\(selectedTargets.count))")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
+
+                Group {
+                    if selectedTargets.isEmpty {
+                        Text("No apps or websites selected yet.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                    } else {
+                        List(sortedSelectedTargets, id: \.self) { target in
+                            HStack(spacing: 8) {
+                                TargetIconView(target: target, size: 18)
+                                Text(target.displayName)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button {
+                                    selectedTargets.remove(target)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove \(target.displayName)")
+                            }
+                        }
+                        .scrollContentBackground(.hidden)
+                    }
+                }
+                .frame(height: 84)
                 .background(Color.primary.opacity(0.04), in: listShape)
                 .clipShape(listShape)
                 .overlay(
@@ -913,6 +1021,7 @@ struct ScheduleEditorSheet: View {
         .frame(width: 450)
         .background(.regularMaterial)
         .onAppear {
+            installedApps = InstalledAppInfo.scanInstalledApps()
             if let existing {
                 name = existing.name
                 startHour = existing.startMinute / 60
@@ -922,6 +1031,33 @@ struct ScheduleEditorSheet: View {
                 weekdays = existing.weekdays
                 selectedTargets = Set(existing.targets)
             }
+        }
+    }
+
+    private var knownWebsites: [RuleTarget] {
+        Array(Set(availableTargets.filter { $0.kind == .website }).union(selectedTargets.filter { $0.kind == .website }))
+            .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+
+    private var filteredApps: [InstalledAppInfo] {
+        if appSearch.trimmingCharacters(in: .whitespaces).isEmpty {
+            return installedApps
+        }
+        return installedApps.filter {
+            $0.displayName.localizedCaseInsensitiveContains(appSearch)
+                || $0.bundleIdentifier.localizedCaseInsensitiveContains(appSearch)
+        }
+    }
+
+    private var sortedSelectedTargets: [RuleTarget] {
+        selectedTargets.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+
+    private func addWebsiteDomain() {
+        let norm = RuleTarget.normalizeDomain(extraDomain)
+        if !norm.isEmpty {
+            selectedTargets.insert(RuleTarget(kind: .website, identifier: norm))
+            extraDomain = ""
         }
     }
 
