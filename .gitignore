@@ -1,0 +1,24 @@
+# Swift Package Manager & build artifacts
+.build/
+build/
+.swiftpm/
+Packages/
+Package.resolved
+
+# Xcode
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*~
+
+# Local planning & agent docs
+AGENTS.md
+PLAN.md
+SPEC.md
