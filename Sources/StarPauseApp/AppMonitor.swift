@@ -1,14 +1,21 @@
 import AppKit
+import ApplicationServices
+import Combine
 import Foundation
 import StarPauseCore
 
 @MainActor
-public final class AppMonitor {
+public final class AppMonitor: ObservableObject {
+    private static let fullScreenAttribute: CFString = "AXFullScreen" as CFString
+
+    @Published public private(set) var accessibilityPermissionGranted: Bool = AXIsProcessTrusted()
+
     private let daemonClient: DaemonClient
     private let onIntercept: (RuleTarget, BlockStatus, String?) -> Void
     private var observers: [NSObjectProtocol] = []
     private var sweepTimer: Timer?
     private var lastPromptedAt: [String: Date] = [:]
+    private var reduceTasks: [String: Task<Void, Never>] = [:]
 
     public init(
         daemonClient: DaemonClient,
@@ -16,6 +23,24 @@ public final class AppMonitor {
     ) {
         self.daemonClient = daemonClient
         self.onIntercept = onIntercept
+    }
+
+    public func refreshAccessibilityPermission() {
+        let trusted = AXIsProcessTrusted()
+        if accessibilityPermissionGranted != trusted {
+            accessibilityPermissionGranted = trusted
+        }
+    }
+
+    public func requestAccessibilityPermission() {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        let trusted = AXIsProcessTrustedWithOptions(options)
+        if accessibilityPermissionGranted != trusted {
+            accessibilityPermissionGranted = trusted
+        }
+        if !trusted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     public func start() {
@@ -61,11 +86,27 @@ public final class AppMonitor {
         observers.removeAll()
         sweepTimer?.invalidate()
         sweepTimer = nil
+        for task in reduceTasks.values {
+            task.cancel()
+        }
+        reduceTasks.removeAll()
+    }
+
+    private var hasWatchedAppRules: Bool {
+        let config = daemonClient.state.config
+        if config.limits.contains(where: { $0.isEnabled && $0.target.kind == .app }) {
+            return true
+        }
+        return config.schedules.contains(where: { $0.isEnabled && $0.targets.contains(where: { $0.kind == .app }) })
     }
 
     private func sweepRunningApps() {
+        guard hasWatchedAppRules else { return }
         for app in NSWorkspace.shared.runningApplications {
             guard !app.isTerminated, !app.isHidden else { continue }
+            if let bundleId = app.bundleIdentifier, reduceTasks[bundleId] != nil {
+                continue
+            }
             evaluate(app: app, showOverlay: app.isActive)
         }
     }
@@ -80,13 +121,8 @@ public final class AppMonitor {
         switch status {
         case .allowed, .activeSession:
             return
-        case .blockedBySchedule, .dailyLimitReached:
-            app.hide()
-            if showOverlay {
-                triggerOverlayIfNeeded(target: target, status: status, now: now)
-            }
-        case .requiresPause:
-            app.hide()
+        case .blockedBySchedule, .dailyLimitReached, .requiresPause:
+            reduceApp(app)
             if showOverlay {
                 triggerOverlayIfNeeded(target: target, status: status, now: now)
             }
@@ -118,22 +154,145 @@ public final class AppMonitor {
         return nil
     }
 
-    public func hideApp(bundleIdentifier: String) {
-        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == bundleIdentifier && !app.isTerminated {
+    public func reduceApp(_ app: NSRunningApplication) {
+        guard let bundleId = app.bundleIdentifier, !app.isTerminated else { return }
+        if reduceTasks[bundleId] != nil {
+            return
+        }
+
+        guard AXIsProcessTrusted() else {
             app.hide()
+            return
+        }
+
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(axApp, 0.5)
+
+        let windows = axWindows(for: axApp)
+        var fullScreenWindows: [AXUIElement] = []
+
+        for window in windows {
+            if axBoolAttribute(window, attribute: Self.fullScreenAttribute) == true {
+                AXUIElementSetAttributeValue(window, Self.fullScreenAttribute, kCFBooleanFalse)
+                fullScreenWindows.append(window)
+            } else if axBoolAttribute(window, attribute: kAXMinimizedAttribute as CFString) != true {
+                AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+            }
+        }
+
+        if fullScreenWindows.isEmpty {
+            app.hide()
+            return
+        }
+
+        let task = Task { @MainActor [weak self] in
+            defer {
+                self?.reduceTasks.removeValue(forKey: bundleId)
+            }
+
+            for _ in 0..<18 {
+                if Task.isCancelled { return }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                if Task.isCancelled { return }
+                let anyStillFullScreen = fullScreenWindows.contains { window in
+                    self?.axBoolAttribute(window, attribute: Self.fullScreenAttribute) == true
+                }
+                if !anyStillFullScreen {
+                    break
+                }
+            }
+
+            if Task.isCancelled { return }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard !Task.isCancelled, let self else { return }
+
+            let target = RuleTarget(kind: .app, identifier: bundleId)
+            let currentStatus = self.daemonClient.blockStatus(for: target, at: Date())
+            switch currentStatus {
+            case .allowed, .activeSession:
+                return
+            case .blockedBySchedule, .dailyLimitReached, .requiresPause:
+                break
+            }
+
+            for window in fullScreenWindows {
+                AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+            }
+            for window in self.axWindows(for: axApp) {
+                if self.axBoolAttribute(window, attribute: kAXMinimizedAttribute as CFString) != true {
+                    AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+                }
+            }
+
+            if !app.isTerminated {
+                app.hide()
+            }
+        }
+        reduceTasks[bundleId] = task
+    }
+
+    public func reduceApp(bundleIdentifier: String) {
+        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == bundleIdentifier && !app.isTerminated {
+            reduceApp(app)
         }
     }
 
+    public func hideApp(bundleIdentifier: String) {
+        reduceApp(bundleIdentifier: bundleIdentifier)
+    }
+
     public func activateApp(bundleIdentifier: String) {
-        if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleIdentifier }) {
-            running.unhide()
-            running.activate(options: [.activateAllWindows])
+        if let existingTask = reduceTasks.removeValue(forKey: bundleIdentifier) {
+            existingTask.cancel()
+        }
+
+        let matching = NSWorkspace.shared.runningApplications.filter {
+            $0.bundleIdentifier == bundleIdentifier && !$0.isTerminated
+        }
+        if !matching.isEmpty {
+            let trusted = AXIsProcessTrusted()
+            for running in matching {
+                if trusted {
+                    let axApp = AXUIElementCreateApplication(running.processIdentifier)
+                    AXUIElementSetMessagingTimeout(axApp, 0.5)
+                    for window in axWindows(for: axApp) {
+                        if axBoolAttribute(window, attribute: kAXMinimizedAttribute as CFString) == true {
+                            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                        }
+                    }
+                }
+                running.unhide()
+                running.activate(options: [.activateAllWindows])
+            }
             return
         }
+
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             NSWorkspace.shared.openApplication(at: url, configuration: config)
         }
+    }
+
+    private func axWindows(for axApp: AXUIElement) -> [AXUIElement] {
+        var windowsRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef)
+        guard err == .success, let windows = windowsRef as? [AXUIElement] else {
+            return []
+        }
+        return windows
+    }
+
+    private func axBoolAttribute(_ element: AXUIElement, attribute: CFString) -> Bool? {
+        var valueRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, attribute, &valueRef)
+        guard err == .success else { return nil }
+        if let boolValue = valueRef as? Bool {
+            return boolValue
+        }
+        if let numberValue = valueRef as? NSNumber {
+            return numberValue.boolValue
+        }
+        return nil
     }
 }

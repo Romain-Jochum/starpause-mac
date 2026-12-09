@@ -6,29 +6,32 @@ import SwiftUI
 final class TargetIconCache: ObservableObject {
     static let shared = TargetIconCache()
 
-    @Published private var images: [String: NSImage] = [:]
+    private var appIcons: [String: NSImage] = [:]
+    @Published private var faviconImages: [String: NSImage] = [:]
     private var inFlight = Set<String>()
+    private var failedWebsiteKeys = Set<String>()
 
     func appIcon(bundleIdentifier: String) -> NSImage? {
-        let key = "app:\(bundleIdentifier)"
-        if let cached = images[key] {
+        if let cached = appIcons[bundleIdentifier] {
             return cached
         }
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) else {
             return nil
         }
         let icon = NSWorkspace.shared.icon(forFile: url.path)
-        images[key] = icon
+        appIcons[bundleIdentifier] = icon
         return icon
     }
 
     func websiteIcon(domain: String) -> NSImage? {
         let normalized = RuleTarget.normalizeDomain(domain)
         let key = "web:\(normalized)"
-        if let cached = images[key] {
+        if let cached = faviconImages[key] {
             return cached
         }
-        guard !normalized.isEmpty, !inFlight.contains(key) else {
+        guard !normalized.isEmpty,
+              !inFlight.contains(key),
+              !failedWebsiteKeys.contains(key) else {
             return nil
         }
         inFlight.insert(key)
@@ -36,6 +39,7 @@ final class TargetIconCache: ObservableObject {
         guard let encoded = normalized.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: "https://www.google.com/s2/favicons?domain=\(encoded)&sz=64") else {
             inFlight.remove(key)
+            failedWebsiteKeys.insert(key)
             return nil
         }
 
@@ -45,10 +49,13 @@ final class TargetIconCache: ObservableObject {
                 let (data, response) = try await URLSession.shared.data(from: url)
                 if let http = response as? HTTPURLResponse, http.statusCode == 200,
                    let img = NSImage(data: data), img.size.width > 1 {
-                    self.images[key] = img
+                    self.faviconImages[key] = img
+                } else {
+                    self.failedWebsiteKeys.insert(key)
                 }
             } catch {
                 // Fall back silently to globe icon
+                self.failedWebsiteKeys.insert(key)
             }
         }
         return nil

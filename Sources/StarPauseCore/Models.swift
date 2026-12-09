@@ -280,6 +280,14 @@ public struct DaemonState: Codable, Equatable, Sendable {
             pendingConfigChange: nil
         )
     }
+
+    public func isUIEquivalent(to other: DaemonState) -> Bool {
+        config == other.config
+            && activeSessions == other.activeSessions
+            && dailyUsage == other.dailyUsage
+            && lastResetDayKey == other.lastResetDayKey
+            && pendingConfigChange == other.pendingConfigChange
+    }
 }
 
 public enum BlockStatus: Codable, Equatable, Sendable {

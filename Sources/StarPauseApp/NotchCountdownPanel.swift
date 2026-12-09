@@ -37,6 +37,7 @@ public final class NotchCountdownController {
 
     public func hide() {
         panel?.orderOut(nil)
+        panel?.contentView = nil
         panel = nil
     }
 

@@ -336,4 +336,65 @@ final class RuleEngineTests: XCTestCase {
         let decoded = try JSONDecoder().decode(RuleConfig.self, from: Data(json.utf8))
         XCTAssertEqual(decoded.cooldownSeconds, 10)
     }
+
+    // MARK: - DaemonState UI Equivalence
+
+    func testDaemonStateUIEquivalenceIgnoresLastHeartbeatAt() {
+        let now = makeDate(day: 7, hour: 12, minute: 0)
+        let yt = RuleTarget(kind: .website, identifier: "youtube.com", displayName: "YouTube")
+        let base = DaemonState(
+            config: RuleConfig(limits: [LimitRule(target: yt, mode: .byOpens, dailyLimit: 2)]),
+            activeSessions: [ActiveSession(target: yt, startedAt: now, expiresAt: now.addingTimeInterval(300))],
+            dailyUsage: [yt.identifier: DailyUsage(opensUsed: 1, minutesUsed: 5)],
+            lastResetDayKey: "2026-12-07",
+            lastHeartbeatAt: nil,
+            pendingConfigChange: nil
+        )
+
+        var withHeartbeat = base
+        withHeartbeat.lastHeartbeatAt = now
+        XCTAssertTrue(base.isUIEquivalent(to: withHeartbeat))
+        XCTAssertTrue(withHeartbeat.isUIEquivalent(to: base))
+
+        var withLaterHeartbeat = base
+        withLaterHeartbeat.lastHeartbeatAt = now.addingTimeInterval(5)
+        XCTAssertTrue(withHeartbeat.isUIEquivalent(to: withLaterHeartbeat))
+    }
+
+    func testDaemonStateUIEquivalenceDetectsUIRelatedDifferences() {
+        let now = makeDate(day: 7, hour: 12, minute: 0)
+        let yt = RuleTarget(kind: .website, identifier: "youtube.com", displayName: "YouTube")
+        let base = DaemonState(
+            config: RuleConfig(limits: [LimitRule(target: yt, mode: .byOpens, dailyLimit: 2)]),
+            activeSessions: [ActiveSession(target: yt, startedAt: now, expiresAt: now.addingTimeInterval(300))],
+            dailyUsage: [yt.identifier: DailyUsage(opensUsed: 1, minutesUsed: 5)],
+            lastResetDayKey: "2026-12-07",
+            lastHeartbeatAt: now,
+            pendingConfigChange: nil
+        )
+
+        var diffConfig = base
+        diffConfig.config.pauseSeconds = 20
+        XCTAssertFalse(base.isUIEquivalent(to: diffConfig))
+
+        var diffSessions = base
+        diffSessions.activeSessions = []
+        XCTAssertFalse(base.isUIEquivalent(to: diffSessions))
+
+        var diffUsage = base
+        diffUsage.dailyUsage[yt.identifier] = DailyUsage(opensUsed: 2, minutesUsed: 5)
+        XCTAssertFalse(base.isUIEquivalent(to: diffUsage))
+
+        var diffDayKey = base
+        diffDayKey.lastResetDayKey = "2026-12-08"
+        XCTAssertFalse(base.isUIEquivalent(to: diffDayKey))
+
+        var diffPending = base
+        diffPending.pendingConfigChange = PendingConfigChange(
+            newConfig: RuleConfig(pauseSeconds: 5),
+            requestedAt: now,
+            appliesAt: now.addingTimeInterval(10)
+        )
+        XCTAssertFalse(base.isUIEquivalent(to: diffPending))
+    }
 }

@@ -4,7 +4,7 @@ import StarPauseCore
 import SwiftUI
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
     private var mainWindow: NSWindow?
     private var cancellables = Set<AnyCancellable>()
@@ -93,27 +93,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func bindMenuBarCountdown() {
-        daemonClient.$now
+        daemonClient.nowSubject
             .combineLatest(daemonClient.$state)
             .sink { [weak self] now, _ in
                 guard let self, let button = self.statusItem?.button else { return }
-                let session = self.daemonClient.soonestActiveSession
+                let session = self.daemonClient.soonestActiveSession(at: now)
                 self.notchController.update(session: session, now: now)
+                let newTitle: String
                 if let session {
                     let secs = session.remainingSeconds(at: now)
                     let m = secs / 60
                     let s = secs % 60
-                    button.title = String(format: " %d:%02d", m, s)
+                    newTitle = String(format: " %d:%02d", m, s)
                 } else {
-                    button.title = ""
+                    newTitle = ""
+                }
+                if button.title != newTitle {
+                    button.title = newTitle
                 }
             }
             .store(in: &cancellables)
     }
 
     @objc private func openMainWindow() {
+        appMonitor.refreshAccessibilityPermission()
         if mainWindow == nil {
-            let contentView = MainWindowView(daemonClient: daemonClient, safariMonitor: safariMonitor)
+            let contentView = MainWindowView(
+                daemonClient: daemonClient,
+                safariMonitor: safariMonitor,
+                appMonitor: appMonitor
+            )
             let window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 560, height: 600),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -128,10 +137,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.contentView = NSHostingView(rootView: contentView)
             window.center()
             window.isReleasedWhenClosed = false
+            window.delegate = self
             self.mainWindow = window
         }
         mainWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if notification.object as? NSWindow === mainWindow {
+            mainWindow?.delegate = nil
+            mainWindow?.contentView = nil
+            mainWindow = nil
+        }
     }
 
     @objc private func quitApp() {

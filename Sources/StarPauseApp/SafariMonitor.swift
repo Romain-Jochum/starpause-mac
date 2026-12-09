@@ -59,7 +59,18 @@ public final class SafariMonitor: ObservableObject {
         }
     }
 
+    private var hasWatchedWebsites: Bool {
+        let config = daemonClient.state.config
+        if config.limits.contains(where: { $0.isEnabled && $0.target.kind == .website }) {
+            return true
+        }
+        return config.schedules.contains { schedule in
+            schedule.isEnabled && schedule.targets.contains(where: { $0.kind == .website })
+        }
+    }
+
     private func pollSafari() {
+        guard hasWatchedWebsites else { return }
         guard isSafariRunning() else { return }
         guard let script = listTabsScript else { return }
 
@@ -67,12 +78,14 @@ public final class SafariMonitor: ObservableObject {
         let result = script.executeAndReturnError(&errorInfo)
         if let err = errorInfo {
             let errNum = err[NSAppleScript.errorNumber] as? Int ?? 0
-            if errNum == -1743 {
+            if errNum == -1743, !automationPermissionDenied {
                 automationPermissionDenied = true
             }
             return
         }
-        automationPermissionDenied = false
+        if automationPermissionDenied {
+            automationPermissionDenied = false
+        }
 
         guard let raw = result.stringValue, !raw.isEmpty else { return }
         let urls = raw.split(separator: "\n").map(String.init)

@@ -73,6 +73,7 @@ public final class PauseOverlayController {
 
     public func dismiss() {
         panel?.orderOut(nil)
+        panel?.contentView = nil
         panel = nil
     }
 }

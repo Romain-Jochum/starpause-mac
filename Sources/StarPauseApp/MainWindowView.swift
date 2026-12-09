@@ -44,6 +44,7 @@ struct InstalledAppInfo: Identifiable, Hashable {
 struct MainWindowView: View {
     @ObservedObject var daemonClient: DaemonClient
     @ObservedObject var safariMonitor: SafariMonitor
+    @ObservedObject var appMonitor: AppMonitor
 
     @State private var selectedTab: Int = 0
     @State private var editingLimit: LimitRule?
@@ -99,17 +100,27 @@ struct MainWindowView: View {
                 applyConfig(updated)
             }
         }
+        .onAppear {
+            appMonitor.refreshAccessibilityPermission()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            appMonitor.refreshAccessibilityPermission()
+        }
     }
 
     private var topHeaderBar: some View {
-        ZStack {
-            Picker("Section", selection: $selectedTab) {
-                Label("Limits", systemImage: "hourglass").tag(0)
-                Label("Schedules", systemImage: "moon.fill").tag(1)
+        let containerShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return ZStack {
+            HStack(spacing: 2) {
+                tabSegmentButton(title: "Limits", systemImage: "hourglass", index: 0)
+                tabSegmentButton(title: "Schedules", systemImage: "moon.fill", index: 1)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 220)
+            .padding(2)
+            .background(containerShape.fill(Color.primary.opacity(0.08)))
+            .overlay(
+                containerShape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+            )
+            .frame(maxWidth: 230)
             .padding(.horizontal, 80)
 
             HStack {
@@ -130,9 +141,39 @@ struct MainWindowView: View {
         .padding(.horizontal, 16)
     }
 
+    private func tabSegmentButton(title: String, systemImage: String, index: Int) -> some View {
+        let isSelected = selectedTab == index
+        let pillShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        return Button {
+            selectedTab = index
+        } label: {
+            Label(title, systemImage: systemImage)
+                .font(.system(size: 12.5, weight: .medium))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .padding(.horizontal, 8)
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                .background(
+                    pillShape.fill(isSelected ? Color.accentColor : Color.clear)
+                )
+                .contentShape(pillShape)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var needsAccessibilityPermission: Bool {
+        guard !appMonitor.accessibilityPermissionGranted else { return false }
+        let config = daemonClient.state.config
+        if config.limits.contains(where: { $0.isEnabled && $0.target.kind == .app }) {
+            return true
+        }
+        return config.schedules.contains(where: { $0.isEnabled && $0.targets.contains(where: { $0.kind == .app }) })
+    }
+
     @ViewBuilder
     private var banners: some View {
         let hasAnyBanner = safariMonitor.automationPermissionDenied
+            || needsAccessibilityPermission
             || !daemonClient.isConnected
             || daemonClient.state.pendingConfigChange != nil
             || feedbackMessage != nil
@@ -140,7 +181,7 @@ struct MainWindowView: View {
         if hasAnyBanner {
             VStack(spacing: 8) {
                 if safariMonitor.automationPermissionDenied {
-                    bannerCard(tint: .orange) {
+                    BannerCardView(tint: .orange) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                         Text("Safari Automation denied (-1743). Enable StarPause in System Settings → Privacy & Security → Automation → Safari.")
@@ -149,8 +190,23 @@ struct MainWindowView: View {
                     }
                 }
 
+                if needsAccessibilityPermission {
+                    BannerCardView(tint: .orange) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Accessibility permission is needed to exit full-screen and minimize blocked apps.")
+                            .font(.caption)
+                        Spacer()
+                        Button("Grant Access") {
+                            appMonitor.requestAccessibilityPermission()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
                 if !daemonClient.isConnected {
-                    bannerCard(tint: .red) {
+                    BannerCardView(tint: .red) {
                         Image(systemName: "bolt.slash.fill")
                             .foregroundStyle(.red)
                         Text("Daemon disconnected (/var/run/starpause.sock). Run sudo ./scripts/install.sh.")
@@ -163,50 +219,25 @@ struct MainWindowView: View {
                 }
 
                 if let pending = daemonClient.state.pendingConfigChange {
-                    let remaining = max(0, Int(ceil(pending.appliesAt.timeIntervalSince(daemonClient.now))))
-                    let nextStep = min(pending.confirmationsDone + 1, pending.requiredConfirmations)
-                    let stepSuffix = pending.requiredConfirmations > 1 ? " (\(nextStep)/\(pending.requiredConfirmations))" : ""
-                    bannerCard(tint: .blue) {
-                        Image(systemName: remaining > 0 ? "clock.badge.exclamationmark" : "checkmark.circle.fill")
-                            .foregroundStyle(.blue)
-                        if remaining > 0 {
-                            Text("Weakening change\(stepSuffix) — available to confirm in \(remaining)s")
-                                .font(.caption)
-                                .monospacedDigit()
-                        } else {
-                            Text("Weakening change\(stepSuffix) ready — click Confirm to apply")
-                                .font(.caption.weight(.medium))
-                        }
-                        Spacer()
-                        if remaining > 0 {
-                            Button("Confirm\(stepSuffix) (\(remaining)s)") {}
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .monospacedDigit()
-                                .disabled(true)
-                        } else {
-                            Button("Confirm\(stepSuffix)") {
-                                Task {
-                                    _ = await daemonClient.confirmPendingConfig()
-                                    feedbackMessage = nil
-                                }
+                    PendingConfigBannerView(
+                        pending: pending,
+                        onConfirm: {
+                            Task {
+                                _ = await daemonClient.confirmPendingConfig()
+                                feedbackMessage = nil
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                        }
-                        Button("Cancel") {
+                        },
+                        onCancel: {
                             Task {
                                 _ = await daemonClient.cancelPendingConfig()
                                 feedbackMessage = nil
                             }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
+                    )
                 }
 
                 if let msg = feedbackMessage {
-                    bannerCard(tint: .secondary) {
+                    BannerCardView(tint: .secondary) {
                         Text(msg)
                             .font(.caption)
                         Spacer()
@@ -219,23 +250,6 @@ struct MainWindowView: View {
             .padding(.horizontal, 16)
             .padding(.top, 12)
         }
-    }
-
-    private func bannerCard<Content: View>(tint: Color, @ViewBuilder content: () -> Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        return HStack(spacing: 8) {
-            content()
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            shape.fill(Color(nsColor: .controlBackgroundColor).opacity(0.72))
-        )
-        .background(shape.fill(tint.opacity(0.12)))
-        .overlay(
-            shape.strokeBorder(tint.opacity(0.35), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
     }
 
     private var limitsTab: some View {
@@ -257,24 +271,26 @@ struct MainWindowView: View {
     }
 
     private var schedulesTab: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                ForEach(daemonClient.state.config.schedules) { schedule in
-                    let active = engine.isScheduleActive(schedule, at: daemonClient.now)
-                    ScheduleCardView(
-                        schedule: schedule,
-                        isActive: active,
-                        timeRangeText: "\(formatMinute(schedule.startMinute)) – \(formatMinute(schedule.endMinute))"
-                    ) {
-                        editingSchedule = schedule
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            ScrollView {
+                VStack(spacing: 14) {
+                    ForEach(daemonClient.state.config.schedules) { schedule in
+                        let active = engine.isScheduleActive(schedule, at: context.date)
+                        ScheduleCardView(
+                            schedule: schedule,
+                            isActive: active,
+                            timeRangeText: "\(formatMinute(schedule.startMinute)) – \(formatMinute(schedule.endMinute))"
+                        ) {
+                            editingSchedule = schedule
+                        }
+                    }
+
+                    AddScheduleTile {
+                        showingAddSchedule = true
                     }
                 }
-
-                AddScheduleTile {
-                    showingAddSchedule = true
-                }
+                .padding(18)
             }
-            .padding(18)
         }
     }
 
@@ -338,6 +354,71 @@ struct MainWindowView: View {
 
     private func formatMinute(_ minute: Int) -> String {
         String(format: "%02d:%02d", (minute / 60) % 24, minute % 60)
+    }
+}
+
+// MARK: - Banners
+
+private struct BannerCardView<Content: View>: View {
+    let tint: Color
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        HStack(spacing: 8) {
+            content()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            shape.fill(Color(nsColor: .controlBackgroundColor).opacity(0.72))
+        )
+        .background(shape.fill(tint.opacity(0.12)))
+        .overlay(
+            shape.strokeBorder(tint.opacity(0.35), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
+    }
+}
+
+private struct PendingConfigBannerView: View {
+    let pending: PendingConfigChange
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let remaining = max(0, Int(ceil(pending.appliesAt.timeIntervalSince(context.date))))
+            let nextStep = min(pending.confirmationsDone + 1, pending.requiredConfirmations)
+            let stepSuffix = pending.requiredConfirmations > 1 ? " (\(nextStep)/\(pending.requiredConfirmations))" : ""
+            BannerCardView(tint: .blue) {
+                Image(systemName: remaining > 0 ? "clock.badge.exclamationmark" : "checkmark.circle.fill")
+                    .foregroundStyle(.blue)
+                if remaining > 0 {
+                    Text("Weakening change\(stepSuffix) — available to confirm in \(remaining)s")
+                        .font(.caption)
+                        .monospacedDigit()
+                } else {
+                    Text("Weakening change\(stepSuffix) ready — click Confirm to apply")
+                        .font(.caption.weight(.medium))
+                }
+                Spacer()
+                if remaining > 0 {
+                    Button("Confirm\(stepSuffix) (\(remaining)s)") {}
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .monospacedDigit()
+                        .disabled(true)
+                } else {
+                    Button("Confirm\(stepSuffix)", action: onConfirm)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
     }
 }
 
@@ -625,10 +706,15 @@ struct LimitEditorSheet: View {
                             .textFieldStyle(.roundedBorder)
                         List(filteredApps, selection: $selectedApp) { app in
                             HStack(spacing: 8) {
-                                Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fit)
-                                    .frame(width: 20, height: 20)
+                                if let icon = TargetIconCache.shared.appIcon(bundleIdentifier: app.bundleIdentifier) {
+                                    Image(nsImage: icon)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fit)
+                                        .frame(width: 20, height: 20)
+                                } else {
+                                    Image(systemName: "app.fill")
+                                        .frame(width: 20, height: 20)
+                                }
                                 Text(app.displayName)
                                 Spacer()
                                 Text(app.bundleIdentifier)

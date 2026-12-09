@@ -1,3 +1,4 @@
+import Combine
 import Darwin
 import Foundation
 import StarPauseCore
@@ -15,7 +16,11 @@ public final class DaemonClient: ObservableObject {
     @Published public private(set) var blockedDomains: [String] = []
     @Published public private(set) var isConnected: Bool = false
     @Published public private(set) var lastError: String?
-    @Published public private(set) var now: Date = Date()
+    public let nowSubject = CurrentValueSubject<Date, Never>(Date())
+
+    public var now: Date {
+        nowSubject.value
+    }
 
     public init(socketPath: String = DaemonClient.defaultSocketPath) {
         self.socketPath = socketPath
@@ -29,12 +34,7 @@ public final class DaemonClient: ObservableObject {
                 self?.sendHeartbeat()
             }
         }
-        uiTickTimer?.invalidate()
-        uiTickTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.now = Date()
-            }
-        }
+        syncTickTimer()
     }
 
     public func stop() {
@@ -42,6 +42,19 @@ public final class DaemonClient: ObservableObject {
         heartbeatTimer = nil
         uiTickTimer?.invalidate()
         uiTickTimer = nil
+    }
+
+    private func syncTickTimer() {
+        if state.activeSessions.isEmpty {
+            uiTickTimer?.invalidate()
+            uiTickTimer = nil
+        } else if uiTickTimer == nil {
+            uiTickTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.nowSubject.send(Date())
+                }
+            }
+        }
     }
 
     public func refreshStatus() {
@@ -82,8 +95,12 @@ public final class DaemonClient: ObservableObject {
     }
 
     public var soonestActiveSession: ActiveSession? {
+        soonestActiveSession(at: nowSubject.value)
+    }
+
+    public func soonestActiveSession(at date: Date) -> ActiveSession? {
         state.activeSessions
-            .filter { $0.isActive(at: now) }
+            .filter { $0.isActive(at: date) }
             .sorted { $0.expiresAt < $1.expiresAt }
             .first
     }
@@ -107,18 +124,34 @@ public final class DaemonClient: ObservableObject {
 
         switch result {
         case .success(let response):
-            self.isConnected = true
-            self.lastError = response.ok ? nil : response.message
-            if let newState = response.state {
-                self.state = newState
+            if !self.isConnected {
+                self.isConnected = true
             }
-            if let domains = response.blockedDomains {
+            let newError = response.ok ? nil : response.message
+            if self.lastError != newError {
+                self.lastError = newError
+            }
+            if let newState = response.state {
+                if !newState.activeSessions.isEmpty {
+                    self.nowSubject.send(Date())
+                }
+                if !self.state.isUIEquivalent(to: newState) {
+                    self.state = newState
+                }
+                self.syncTickTimer()
+            }
+            if let domains = response.blockedDomains, self.blockedDomains != domains {
                 self.blockedDomains = domains
             }
             return response
         case .failure(let error):
-            self.isConnected = false
-            self.lastError = error.localizedDescription
+            if self.isConnected {
+                self.isConnected = false
+            }
+            let newError = error.localizedDescription
+            if self.lastError != newError {
+                self.lastError = newError
+            }
             return nil
         }
     }
